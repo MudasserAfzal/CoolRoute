@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+httpx
+python-dotenv
+osmnx
+shapely
+scipy
+networkx
+pyproj

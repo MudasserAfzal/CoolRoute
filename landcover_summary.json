@@ -1,0 +1,30 @@
+{
+  "park_central_park": {
+    "n_tiles": 77,
+    "avg_mean": 29.768800000000017,
+    "avg_range": [
+      29.7688,
+      29.7688
+    ],
+    "max_mean": 35.39,
+    "max_range": [
+      35.39,
+      35.39
+    ],
+    "min_mean": 25.55999999999996
+  },
+  "pavement_times_square": {
+    "n_tiles": 12,
+    "avg_mean": 28.909008333333333,
+    "avg_range": [
+      28.7383,
+      29.1448
+    ],
+    "max_mean": 35.02375833333334,
+    "max_range": [
+      34.9176,
+      35.1703
+    ],
+    "min_mean": 24.95018333333334
+  }
+}

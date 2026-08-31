@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>CoolRoute</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --border: #2a2e38; --text: #e8eaf0;
+    --muted: #9aa1b0; --accent: #35d0c0; --shortest: #9aa1b0; --coolest: #35d0c0;
+    --warn: #e0a94a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  #app { display: flex; height: 100vh; }
+  #map { flex: 1; }
+  #panel { width: 340px; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 18px; margin: 0; }
+  .sub { color: var(--muted); font-size: 12px; line-height: 1.4; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input[type="date"], select { width: 100%; padding: 6px 8px; background: #10121a; color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+  input[type="range"] { width: 100%; }
+  .row { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  button { background: var(--accent); color: #06201c; border: none; border-radius: 6px;
+    padding: 8px 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  button.secondary { background: #262b36; color: var(--text); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .card { background: #10121a; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  .stat-line { display: flex; justify-content: space-between; font-size: 13px; padding: 3px 0; }
+  .stat-line b { font-weight: 600; }
+  #status { font-size: 12px; color: var(--warn); min-height: 16px; }
+  .divider { border-top: 1px solid var(--border); margin: 4px 0; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="map"></div>
+  <div id="panel">
+    <div>
+      <h1>CoolRoute</h1>
+      <p class="sub">Click two points on the map to set start and end — routes for a walk, not the sunny side of a street. Data is coarse (~city-block scale); treat results as directional, not precise. Temperature field type (surface vs. air) is unverified.</p>
+    </div>
+
+    <div>
+      <label for="date">Date</label>
+      <input type="date" id="date" />
+    </div>
+
+    <div>
+      <label for="heatfield">Heat basis</label>
+      <select id="heatfield">
+        <option value="max_temperature">Peak heat (daily max)</option>
+        <option value="min_temperature">Cooler-case (daily min)</option>
+      </select>
+    </div>
+
+    <div>
+      <label for="beta">Heat aversion (beta = <span id="betaval">8.0</span>)</label>
+      <input type="range" id="beta" min="0" max="20" step="0.5" value="8" />
+      <div class="row"><span>shortest</span><span>coolest</span></div>
+    </div>
+
+    <div style="display:flex; gap:8px;">
+      <button id="demoBtn" class="secondary" style="flex:1;">Demo route</button>
+      <button id="resetBtn" class="secondary" style="flex:1;">Reset pins</button>
+    </div>
+
+    <div id="status"></div>
+
+    <div class="card">
+      <div><span class="legend-dot" style="background:var(--shortest)"></span>Shortest route</div>
+      <div id="shortestStats" class="sub">—</div>
+      <div class="divider"></div>
+      <div><span class="legend-dot" style="background:var(--coolest)"></span>Coolest route</div>
+      <div id="coolestStats" class="sub">—</div>
+      <div class="divider"></div>
+      <div id="comparison" class="sub" style="color:var(--text); font-weight:600;">—</div>
+    </div>
+
+    <p class="sub" id="synthNote"></p>
+  </div>
+</div>
+
+<script>
+const API = ""; // same origin
+let map, startMarker, endMarker, shortestLine, coolestLine, config;
+
+async function api(path, opts) {
+  const r = await fetch(API + path, opts);
+  if (!r.ok) {
+    const body = await r.json().catch(() => ({}));
+    throw new Error(body.detail || r.statusText);
+  }
+  return r.json();
+}
+
+function setStatus(msg, isError) {
+  const el = document.getElementById("status");
+  el.textContent = msg || "";
+  el.style.color = isError ? "#e05a4a" : "var(--warn)";
+}
+
+async function init() {
+  config = await api("/config");
+  const [minLon, minLat, maxLon, maxLat] = config.bbox;
+
+  map = L.map("map", { zoomControl: true }).fitBounds([[minLat, minLon], [maxLat, maxLon]]);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: "&copy; OpenStreetMap contributors",
+    maxZoom: 19,
+  }).addTo(map);
+  L.rectangle([[minLat, minLon], [maxLat, maxLon]], { color: "#35d0c0", weight: 1, fill: false, dashArray: "4 4" }).addTo(map);
+
+  const dateInput = document.getElementById("date");
+  dateInput.min = config.min_date;
+  dateInput.max = config.max_date;
+  dateInput.value = config.default_date;
+
+  document.getElementById("beta").addEventListener("input", (e) => {
+    document.getElementById("betaval").textContent = parseFloat(e.target.value).toFixed(1);
+    maybeRoute();
+  });
+  document.getElementById("date").addEventListener("change", maybeRoute);
+  document.getElementById("heatfield").addEventListener("change", maybeRoute);
+  document.getElementById("resetBtn").addEventListener("click", resetPins);
+  document.getElementById("demoBtn").addEventListener("click", runDemo);
+
+  map.on("click", onMapClick);
+}
+
+function resetPins() {
+  if (startMarker) map.removeLayer(startMarker);
+  if (endMarker) map.removeLayer(endMarker);
+  if (shortestLine) map.removeLayer(shortestLine);
+  if (coolestLine) map.removeLayer(coolestLine);
+  startMarker = endMarker = shortestLine = coolestLine = null;
+  setStatus("Click a start point, then an end point.");
+  document.getElementById("shortestStats").textContent = "—";
+  document.getElementById("coolestStats").textContent = "—";
+  document.getElementById("comparison").textContent = "—";
+}
+
+function makeMarker(latlng, color) {
+  const marker = L.circleMarker(latlng, { radius: 8, color, fillColor: color, fillOpacity: 0.9 }).addTo(map);
+  marker.on("dragend", maybeRoute);
+  return marker;
+}
+
+// circleMarker isn't draggable by default; use a divIcon marker instead for drag support
+function makeDraggableMarker(latlng, color) {
+  const icon = L.divIcon({
+    className: "",
+    html: `<div style="width:16px;height:16px;border-radius:50%;background:${color};border:2px solid #0f1115;"></div>`,
+    iconSize: [16, 16], iconAnchor: [8, 8],
+  });
+  const marker = L.marker(latlng, { icon, draggable: true }).addTo(map);
+  marker.on("dragend", maybeRoute);
+  return marker;
+}
+
+function isInBbox(latlng) {
+  const [minLon, minLat, maxLon, maxLat] = config.bbox;
+  return latlng.lng >= minLon && latlng.lng <= maxLon && latlng.lat >= minLat && latlng.lat <= maxLat;
+}
+
+function onMapClick(e) {
+  if (!isInBbox(e.latlng)) {
+    setStatus("That point is outside the supported area — pick points inside the dashed box.", true);
+    return;
+  }
+  if (!startMarker) {
+    startMarker = makeDraggableMarker(e.latlng, "#35d0c0");
+    setStatus("Now click an end point.");
+  } else if (!endMarker) {
+    endMarker = makeDraggableMarker(e.latlng, "#e0a94a");
+    setStatus("");
+    maybeRoute();
+  } else {
+    // start a new pair
+    if (shortestLine) map.removeLayer(shortestLine);
+    if (coolestLine) map.removeLayer(coolestLine);
+    map.removeLayer(startMarker); map.removeLayer(endMarker);
+    startMarker = makeDraggableMarker(e.latlng, "#35d0c0");
+    endMarker = null;
+    setStatus("Now click an end point.");
+  }
+}
+
+function fmtMin(m) { return m.toFixed(1) + " min"; }
+function fmtM(m) { return Math.round(m) + " m"; }
+
+async function maybeRoute() {
+  if (!startMarker || !endMarker) return;
+  const start = [startMarker.getLatLng().lng, startMarker.getLatLng().lat];
+  const end = [endMarker.getLatLng().lng, endMarker.getLatLng().lat];
+  const date = document.getElementById("date").value;
+  const heat_field = document.getElementById("heatfield").value;
+  const beta = parseFloat(document.getElementById("beta").value);
+
+  setStatus("Routing...");
+  try {
+    const result = await api("/route", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start, end, date, beta, heat_field }),
+    });
+    drawResult(result);
+    if (result.synthetic) {
+      setStatus("[SYNTHETIC] heat data — no live FortyGuard key/mode active.");
+    } else {
+      setStatus("");
+    }
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+function drawResult(result) {
+  if (shortestLine) map.removeLayer(shortestLine);
+  if (coolestLine) map.removeLayer(coolestLine);
+
+  const toLatLngs = (geom) => geom.coordinates.map(([lon, lat]) => [lat, lon]);
+
+  shortestLine = L.polyline(toLatLngs(result.shortest.geometry), { color: "#9aa1b0", weight: 5, opacity: 0.85 }).addTo(map);
+  coolestLine = L.polyline(toLatLngs(result.coolest.geometry), { color: "#35d0c0", weight: 5, opacity: 0.95, dashArray: shortestLine ? null : null }).addTo(map);
+  coolestLine.bringToFront();
+
+  const fieldLabel = result.heat_field === "max_temperature" ? "peak" : "cooler-case";
+
+  document.getElementById("shortestStats").innerHTML =
+    `${fmtM(result.shortest.distance_m)} · ${fmtMin(result.shortest.walk_minutes)} · avg ${fieldLabel} ${result.shortest.avg_heat.toFixed(1)}°C`;
+  document.getElementById("coolestStats").innerHTML =
+    `${fmtM(result.coolest.distance_m)} · ${fmtMin(result.coolest.walk_minutes)} · avg ${fieldLabel} ${result.coolest.avg_heat.toFixed(1)}°C`;
+
+  const c = result.comparison;
+  if (c.pct_cooler !== null) {
+    const cooler = c.pct_cooler.toFixed(1);
+    const overhead = c.pct_distance_overhead.toFixed(1);
+    document.getElementById("comparison").textContent =
+      `${cooler}% cooler for ${overhead}% more walking (+${fmtMin(result.coolest.walk_minutes - result.shortest.walk_minutes)})`;
+  } else {
+    document.getElementById("comparison").textContent = "—";
+  }
+
+  document.getElementById("synthNote").textContent = result.synthetic
+    ? "Showing SYNTHETIC heat data — set FORTYGUARD_API_KEY and HEAT_MODE=real to use live data."
+    : `Live FortyGuard data for ${result.date_used}. If shortest and coolest match exactly, that's a real result — no meaningfully cooler street existed nearby for this pair of points. Try the Demo route, a bigger beta, or points further apart.`;
+}
+
+function runDemo() {
+  resetPins();
+  // City Hall -> Battery Park, Lower Manhattan. Verified against live FortyGuard
+  // data: the coolest route detours onto the Hudson River waterfront, ~19% more
+  // walking for ~2-3% lower average heat exposure — the real, modest signal
+  // this dataset supports (see docs/API_FINDINGS.md). Uses a higher beta so the
+  // detour is visible without requiring slider adjustment.
+  const start = { lat: 40.7128, lng: -74.0060 };
+  const end = { lat: 40.7025, lng: -74.0150 };
+  const betaInput = document.getElementById("beta");
+  betaInput.value = "10";
+  document.getElementById("betaval").textContent = "10.0";
+  // Pin to the verified strong-signal day, independent of whatever the date
+  // picker currently shows — other dates (e.g. "yesterday") can have a much
+  // weaker or negligible heat gradient in this bbox, which would make the
+  // demo look broken even though it isn't.
+  document.getElementById("date").value = "2024-07-08";
+  startMarker = makeDraggableMarker(start, "#35d0c0");
+  endMarker = makeDraggableMarker(end, "#e0a94a");
+  map.fitBounds([[start.lat, start.lng], [end.lat, end.lng]], { padding: [80, 80] });
+  maybeRoute();
+}
+
+init();
+</script>
+</body>
+</html>
