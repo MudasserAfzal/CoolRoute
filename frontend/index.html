@@ -5,6 +5,7 @@
 <title>CoolRoute</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
 <style>
   :root {
     --bg: #0f1115; --panel: #171a21; --border: #2a2e38; --text: #e8eaf0;
@@ -14,7 +15,7 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  #app { display: flex; height: 100vh; }
+  #app { display: flex; height: 100vh; position: relative; }
   #map { flex: 1; }
   #panel { width: 340px; background: var(--panel); border-left: 1px solid var(--border);
     padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
@@ -31,15 +32,22 @@
   button:disabled { opacity: 0.5; cursor: default; }
   .card { background: #10121a; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
   .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
-  .stat-line { display: flex; justify-content: space-between; font-size: 13px; padding: 3px 0; }
-  .stat-line b { font-weight: 600; }
   #status { font-size: 12px; color: var(--warn); min-height: 16px; }
   .divider { border-top: 1px solid var(--border); margin: 4px 0; }
   a { color: var(--accent); }
+  #loading {
+    position: absolute; inset: 0; z-index: 2000; background: #0f1115;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  }
+  #loading p { color: var(--muted); font-size: 13px; margin: 0; }
 </style>
 </head>
 <body>
 <div id="app">
+  <div id="loading">
+    <h1>CoolRoute</h1>
+    <p>Loading Manhattan walk network and FortyGuard heat tiles…</p>
+  </div>
   <div id="map"></div>
   <div id="panel">
     <div>
@@ -88,16 +96,41 @@
 </div>
 
 <script>
-const API = ""; // same origin
-let map, startMarker, endMarker, shortestLine, coolestLine, config;
+const WALK_SPEED_M_PER_S = 1.4;
+const CELL = 0.002;
+let net, graph, adj, nodeGrid, map, heatLayer;
+let startMarker, endMarker, shortestLine, coolestLine;
+let edgeHeat = null, heatKey = "";
 
-async function api(path, opts) {
-  const r = await fetch(API + path, opts);
-  if (!r.ok) {
-    const body = await r.json().catch(() => ({}));
-    throw new Error(body.detail || r.statusText);
+class MinHeap {
+  constructor() { this.a = []; }
+  push(x) { this.a.push(x); this._up(this.a.length - 1); }
+  pop() {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) { a[0] = last; this._down(0); }
+    return top;
   }
-  return r.json();
+  get size() { return this.a.length; }
+  _up(i) {
+    const a = this.a;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (a[p][0] <= a[i][0]) break;
+      [a[p], a[i]] = [a[i], a[p]];
+      i = p;
+    }
+  }
+  _down(i) {
+    const a = this.a, n = a.length;
+    while (true) {
+      let s = i, l = i * 2 + 1, r = l + 1;
+      if (l < n && a[l][0] < a[s][0]) s = l;
+      if (r < n && a[r][0] < a[s][0]) s = r;
+      if (s === i) break;
+      [a[s], a[i]] = [a[i], a[s]];
+      i = s;
+    }
+  }
 }
 
 function setStatus(msg, isError) {
@@ -106,32 +139,258 @@ function setStatus(msg, isError) {
   el.style.color = isError ? "#e05a4a" : "var(--warn)";
 }
 
-async function init() {
-  config = await api("/config");
-  const [minLon, minLat, maxLon, maxLat] = config.bbox;
+function gridKey(lon, lat, minLon, minLat) {
+  const gx = Math.floor((lon - minLon) / CELL);
+  const gy = Math.floor((lat - minLat) / CELL);
+  return gy * 10000 + gx;
+}
 
+function buildIndexes() {
+  const n = graph.nlon.length;
+  adj = Array.from({ length: n }, () => []);
+  for (let i = 0; i < graph.eu.length; i++) adj[graph.eu[i]].push(i);
+
+  nodeGrid = new Map();
+  const [minLon, minLat] = net.bbox;
+  for (let i = 0; i < n; i++) {
+    const k = gridKey(graph.nlon[i], graph.nlat[i], minLon, minLat);
+    let b = nodeGrid.get(k);
+    if (!b) { b = []; nodeGrid.set(k, b); }
+    b.push(i);
+  }
+}
+
+function nearestNode(lon, lat) {
+  const [minLon, minLat] = net.bbox;
+  const gx = Math.floor((lon - minLon) / CELL);
+  const gy = Math.floor((lat - minLat) / CELL);
+  let best = -1, bestD = Infinity;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const bucket = nodeGrid.get((gy + dy) * 10000 + (gx + dx));
+      if (!bucket) continue;
+      for (const i of bucket) {
+        const dlon = graph.nlon[i] - lon, dlat = graph.nlat[i] - lat;
+        const d = dlon * dlon + dlat * dlat;
+        if (d < bestD) { bestD = d; best = i; }
+      }
+    }
+  }
+  if (best < 0) {
+    for (let i = 0; i < graph.nlon.length; i++) {
+      const dlon = graph.nlon[i] - lon, dlat = graph.nlat[i] - lat;
+      const d = dlon * dlon + dlat * dlat;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+  }
+  return best;
+}
+
+function syntheticTiles() {
+  const [minLon, minLat, maxLon, maxLat] = net.bbox;
+  const n = 30;
+  const hotLon = minLon + (maxLon - minLon) * 0.65;
+  const hotLat = minLat + (maxLat - minLat) * 0.35;
+  const clon = [], clat = [], tmax = [], tmin = [];
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      const lon = minLon + (maxLon - minLon) * (i + 0.5) / n;
+      const lat = minLat + (maxLat - minLat) * (j + 0.5) / n;
+      const d2 = (lon - hotLon) ** 2 + (lat - hotLat) ** 2;
+      const peak = 28 + 8 * Math.exp(-d2 / 0.0006);
+      clon.push(lon); clat.push(lat);
+      tmax.push(peak); tmin.push(peak - 3.5);
+    }
+  }
+  return { clon, clat, max: tmax, min: tmin };
+}
+
+function attachFromTiles(tiles, field) {
+  const src = field === "min_temperature" ? tiles.min : tiles.max;
+  const [minLon, minLat] = net.bbox;
+  const tGrid = new Map();
+  for (let i = 0; i < tiles.clon.length; i++) {
+    const k = gridKey(tiles.clon[i], tiles.clat[i], minLon, minLat);
+    let b = tGrid.get(k);
+    if (!b) { b = []; tGrid.set(k, b); }
+    b.push(i);
+  }
+  const out = new Float32Array(graph.eu.length);
+  for (let e = 0; e < graph.eu.length; e++) {
+    const lon = (graph.nlon[graph.eu[e]] + graph.nlon[graph.ev[e]]) / 2;
+    const lat = (graph.nlat[graph.eu[e]] + graph.nlat[graph.ev[e]]) / 2;
+    const gx = Math.floor((lon - minLon) / CELL);
+    const gy = Math.floor((lat - minLat) / CELL);
+    let best = 0, bestD = Infinity;
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const bucket = tGrid.get((gy + dy) * 10000 + (gx + dx));
+        if (!bucket) continue;
+        for (const i of bucket) {
+          const dlon = tiles.clon[i] - lon, dlat = tiles.clat[i] - lat;
+          const d = dlon * dlon + dlat * dlat;
+          if (d < bestD) { bestD = d; best = i; }
+        }
+      }
+    }
+    out[e] = src[best];
+  }
+  return out;
+}
+
+function currentHeat(date, field) {
+  const key = date + "|" + field;
+  if (heatKey === key && edgeHeat) return { heat: edgeHeat, synthetic: !(date in net.heat) };
+  let synthetic = false;
+  if (date === net.known_good_date && field === "max_temperature" && graph.emax) {
+    edgeHeat = graph.emax;
+  } else if (date === net.known_good_date && field === "min_temperature" && graph.emin) {
+    edgeHeat = graph.emin;
+  } else if (net.heat[date]) {
+    edgeHeat = attachFromTiles(net.heat[date], field);
+  } else {
+    edgeHeat = attachFromTiles(syntheticTiles(), field);
+    synthetic = true;
+  }
+  heatKey = key;
+  return { heat: edgeHeat, synthetic };
+}
+
+function dijkstra(s, t, weightFn) {
+  const n = graph.nlon.length;
+  const dist = new Float64Array(n).fill(Infinity);
+  const prev = new Int32Array(n).fill(-1);
+  dist[s] = 0;
+  const heap = new MinHeap();
+  heap.push([0, s]);
+  while (heap.size) {
+    const [d, u] = heap.pop();
+    if (d !== dist[u]) continue;
+    if (u === t) break;
+    const edges = adj[u];
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      const v = graph.ev[e];
+      const nd = d + weightFn(e);
+      if (nd < dist[v]) {
+        dist[v] = nd;
+        prev[v] = u;
+        heap.push([nd, v]);
+      }
+    }
+  }
+  if (prev[t] < 0 && s !== t) return null;
+  const path = [];
+  for (let cur = t; cur >= 0; cur = prev[cur]) path.push(cur);
+  path.reverse();
+  return path;
+}
+
+function pathResult(path, heatArr) {
+  const coords = path.map(i => [graph.nlon[i], graph.nlat[i]]);
+  let distM = 0, heatW = 0;
+  for (let i = 0; i < path.length - 1; i++) {
+    const u = path[i], v = path[i + 1];
+    const edges = adj[u];
+    let bestE = -1, bestLen = Infinity;
+    for (let j = 0; j < edges.length; j++) {
+      const e = edges[j];
+      if (graph.ev[e] === v && graph.elen[e] < bestLen) {
+        bestLen = graph.elen[e];
+        bestE = e;
+      }
+    }
+    if (bestE < 0) continue;
+    distM += graph.elen[bestE];
+    heatW += heatArr[bestE] * graph.elen[bestE];
+  }
+  return {
+    geometry: { type: "LineString", coordinates: coords },
+    distance_m: distM,
+    walk_minutes: distM / WALK_SPEED_M_PER_S / 60,
+    avg_heat: distM ? heatW / distM : 0,
+  };
+}
+
+function computeRoutes(start, end, date, heatField, beta) {
+  const { heat, synthetic } = currentHeat(date, heatField);
+  const s = nearestNode(start[0], start[1]);
+  const t = nearestNode(end[0], end[1]);
+  if (s < 0 || t < 0) throw new Error("Could not snap those points to the street network.");
+  if (s === t) throw new Error("start and end map to the same street network node — pick points further apart");
+
+  let hmin = Infinity, hmax = -Infinity;
+  for (let i = 0; i < heat.length; i++) {
+    const v = heat[i];
+    if (v < hmin) hmin = v;
+    if (v > hmax) hmax = v;
+  }
+  const span = Math.max(hmax - hmin, 1e-6);
+
+  const shortestPath = dijkstra(s, t, e => graph.elen[e]);
+  const coolestPath = dijkstra(s, t, e => graph.elen[e] * (1 + beta * (heat[e] - hmin) / span));
+  if (!shortestPath || !coolestPath) throw new Error("No walkable path between those points.");
+
+  const shortest = pathResult(shortestPath, heat);
+  const coolest = pathResult(coolestPath, heat);
+  return {
+    shortest, coolest, synthetic, date_used: date, heat_field: heatField,
+    comparison: {
+      pct_cooler: shortest.avg_heat ? (shortest.avg_heat - coolest.avg_heat) / shortest.avg_heat * 100 : null,
+      pct_distance_overhead: shortest.distance_m ? (coolest.distance_m - shortest.distance_m) / shortest.distance_m * 100 : null,
+    },
+  };
+}
+
+function paintHeat(date) {
+  if (heatLayer) { map.removeLayer(heatLayer); heatLayer = null; }
+  const tiles = net.heat[date] || syntheticTiles();
+  let tmin = Infinity, tmax = -Infinity;
+  for (const v of tiles.max) { if (v < tmin) tmin = v; if (v > tmax) tmax = v; }
+  const span = Math.max(tmax - tmin, 1e-6);
+  const pts = tiles.clon.map((lon, i) => [tiles.clat[i], lon, (tiles.max[i] - tmin) / span]);
+  heatLayer = L.heatLayer(pts, { radius: 22, blur: 18, maxZoom: 17, minOpacity: 0.25 }).addTo(map);
+}
+
+async function init() {
+  const res = await fetch("data/network.json");
+  if (!res.ok) throw new Error("Could not load demo data (" + res.status + ")");
+  net = await res.json();
+  graph = net.graph;
+  buildIndexes();
+
+  const [minLon, minLat, maxLon, maxLat] = net.bbox;
   map = L.map("map", { zoomControl: true }).fitBounds([[minLat, minLon], [maxLat, maxLon]]);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     attribution: "&copy; OpenStreetMap contributors",
     maxZoom: 19,
   }).addTo(map);
-  L.rectangle([[minLat, minLon], [maxLat, maxLon]], { color: "#35d0c0", weight: 1, fill: false, dashArray: "4 4" }).addTo(map);
+  L.rectangle([[minLat, minLon], [maxLat, maxLon]], {
+    color: "#35d0c0", weight: 1, fill: false, dashArray: "4 4",
+  }).addTo(map);
 
   const dateInput = document.getElementById("date");
-  dateInput.min = config.min_date;
-  dateInput.max = config.max_date;
-  dateInput.value = config.default_date;
+  const today = new Date().toISOString().slice(0, 10);
+  dateInput.min = net.min_date;
+  dateInput.max = today;
+  dateInput.value = net.known_good_date;
+  paintHeat(dateInput.value);
 
   document.getElementById("beta").addEventListener("input", (e) => {
     document.getElementById("betaval").textContent = parseFloat(e.target.value).toFixed(1);
     maybeRoute();
   });
-  document.getElementById("date").addEventListener("change", maybeRoute);
+  document.getElementById("date").addEventListener("change", () => {
+    paintHeat(document.getElementById("date").value);
+    maybeRoute();
+  });
   document.getElementById("heatfield").addEventListener("change", maybeRoute);
   document.getElementById("resetBtn").addEventListener("click", resetPins);
   document.getElementById("demoBtn").addEventListener("click", runDemo);
-
   map.on("click", onMapClick);
+
+  document.getElementById("loading").style.display = "none";
+  setStatus("Click a start point, then an end point — or hit Demo route.");
 }
 
 function resetPins() {
@@ -146,13 +405,6 @@ function resetPins() {
   document.getElementById("comparison").textContent = "—";
 }
 
-function makeMarker(latlng, color) {
-  const marker = L.circleMarker(latlng, { radius: 8, color, fillColor: color, fillOpacity: 0.9 }).addTo(map);
-  marker.on("dragend", maybeRoute);
-  return marker;
-}
-
-// circleMarker isn't draggable by default; use a divIcon marker instead for drag support
 function makeDraggableMarker(latlng, color) {
   const icon = L.divIcon({
     className: "",
@@ -165,7 +417,7 @@ function makeDraggableMarker(latlng, color) {
 }
 
 function isInBbox(latlng) {
-  const [minLon, minLat, maxLon, maxLat] = config.bbox;
+  const [minLon, minLat, maxLon, maxLat] = net.bbox;
   return latlng.lng >= minLon && latlng.lng <= maxLon && latlng.lat >= minLat && latlng.lat <= maxLat;
 }
 
@@ -182,7 +434,6 @@ function onMapClick(e) {
     setStatus("");
     maybeRoute();
   } else {
-    // start a new pair
     if (shortestLine) map.removeLayer(shortestLine);
     if (coolestLine) map.removeLayer(coolestLine);
     map.removeLayer(startMarker); map.removeLayer(endMarker);
@@ -195,27 +446,20 @@ function onMapClick(e) {
 function fmtMin(m) { return m.toFixed(1) + " min"; }
 function fmtM(m) { return Math.round(m) + " m"; }
 
-async function maybeRoute() {
+function maybeRoute() {
   if (!startMarker || !endMarker) return;
   const start = [startMarker.getLatLng().lng, startMarker.getLatLng().lat];
   const end = [endMarker.getLatLng().lng, endMarker.getLatLng().lat];
   const date = document.getElementById("date").value;
   const heat_field = document.getElementById("heatfield").value;
   const beta = parseFloat(document.getElementById("beta").value);
-
   setStatus("Routing...");
   try {
-    const result = await api("/route", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start, end, date, beta, heat_field }),
-    });
+    const result = computeRoutes(start, end, date, heat_field, beta);
     drawResult(result);
-    if (result.synthetic) {
-      setStatus("[SYNTHETIC] heat data — no live FortyGuard key/mode active.");
-    } else {
-      setStatus("");
-    }
+    setStatus(result.synthetic
+      ? "[SYNTHETIC] heat data — this date is not in the cached FortyGuard set."
+      : "");
   } catch (err) {
     setStatus(err.message, true);
   }
@@ -224,15 +468,12 @@ async function maybeRoute() {
 function drawResult(result) {
   if (shortestLine) map.removeLayer(shortestLine);
   if (coolestLine) map.removeLayer(coolestLine);
-
   const toLatLngs = (geom) => geom.coordinates.map(([lon, lat]) => [lat, lon]);
-
   shortestLine = L.polyline(toLatLngs(result.shortest.geometry), { color: "#9aa1b0", weight: 5, opacity: 0.85 }).addTo(map);
-  coolestLine = L.polyline(toLatLngs(result.coolest.geometry), { color: "#35d0c0", weight: 5, opacity: 0.95, dashArray: shortestLine ? null : null }).addTo(map);
+  coolestLine = L.polyline(toLatLngs(result.coolest.geometry), { color: "#35d0c0", weight: 5, opacity: 0.95 }).addTo(map);
   coolestLine.bringToFront();
 
   const fieldLabel = result.heat_field === "max_temperature" ? "peak" : "cooler-case";
-
   document.getElementById("shortestStats").innerHTML =
     `${fmtM(result.shortest.distance_m)} · ${fmtMin(result.shortest.walk_minutes)} · avg ${fieldLabel} ${result.shortest.avg_heat.toFixed(1)}°C`;
   document.getElementById("coolestStats").innerHTML =
@@ -240,43 +481,38 @@ function drawResult(result) {
 
   const c = result.comparison;
   if (c.pct_cooler !== null) {
-    const cooler = c.pct_cooler.toFixed(1);
-    const overhead = c.pct_distance_overhead.toFixed(1);
     document.getElementById("comparison").textContent =
-      `${cooler}% cooler for ${overhead}% more walking (+${fmtMin(result.coolest.walk_minutes - result.shortest.walk_minutes)})`;
+      `${c.pct_cooler.toFixed(1)}% cooler for ${c.pct_distance_overhead.toFixed(1)}% more walking (+${fmtMin(result.coolest.walk_minutes - result.shortest.walk_minutes)})`;
   } else {
     document.getElementById("comparison").textContent = "—";
   }
 
   document.getElementById("synthNote").textContent = result.synthetic
-    ? "Showing SYNTHETIC heat data — set FORTYGUARD_API_KEY and HEAT_MODE=real to use live data."
-    : `Live FortyGuard data for ${result.date_used}. If shortest and coolest match exactly, that's a real result — no meaningfully cooler street existed nearby for this pair of points. Try the Demo route, a bigger beta, or points further apart.`;
+    ? "Showing SYNTHETIC heat data — pick a cached FortyGuard date (try 2024-07-08) for live tiles."
+    : `FortyGuard heat tiles for ${result.date_used}. If shortest and coolest match exactly, that's a real result — no meaningfully cooler street existed nearby. Try Demo route, a bigger beta, or points further apart.`;
 }
 
 function runDemo() {
   resetPins();
-  // City Hall -> Battery Park, Lower Manhattan. Verified against live FortyGuard
-  // data: the coolest route detours onto the Hudson River waterfront, ~19% more
-  // walking for ~2-3% lower average heat exposure — the real, modest signal
-  // this dataset supports (see docs/API_FINDINGS.md). Uses a higher beta so the
-  // detour is visible without requiring slider adjustment.
-  const start = { lat: 40.7128, lng: -74.0060 };
-  const end = { lat: 40.7025, lng: -74.0150 };
+  // Chinatown -> Battery Park City / Hudson waterfront. On 2024-07-08 peak heat this
+  // pair shows the dataset's real signal: ~20% more walking for ~4% lower average heat.
+  const start = { lat: 40.7148, lng: -73.9965 };
+  const end = { lat: 40.7048, lng: -74.0172 };
   const betaInput = document.getElementById("beta");
   betaInput.value = "10";
   document.getElementById("betaval").textContent = "10.0";
-  // Pin to the verified strong-signal day, independent of whatever the date
-  // picker currently shows — other dates (e.g. "yesterday") can have a much
-  // weaker or negligible heat gradient in this bbox, which would make the
-  // demo look broken even though it isn't.
   document.getElementById("date").value = "2024-07-08";
+  paintHeat("2024-07-08");
   startMarker = makeDraggableMarker(start, "#35d0c0");
   endMarker = makeDraggableMarker(end, "#e0a94a");
   map.fitBounds([[start.lat, start.lng], [end.lat, end.lng]], { padding: [80, 80] });
   maybeRoute();
 }
 
-init();
+init().catch((err) => {
+  document.getElementById("loading").innerHTML =
+    "<h1>CoolRoute</h1><p>" + err.message + "</p>";
+});
 </script>
 </body>
 </html>

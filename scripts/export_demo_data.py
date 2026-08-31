@@ -30,13 +30,12 @@ HEAT_FILES = {
     "2026-08-30": "2077064f564dc2d5af9ba228619550e7689252b5.json",
 }
 
+TILE_CACHE = ROOT / "backend" / "cache" / "osm_tiles"
 OVERPASS_URLS = [
-    "https://overpass-api.de/api/interpreter",
-    "https://lz4.overpass-api.de/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
 ]
 HEADERS = {
     "User-Agent": "CoolRoute/1.0 (FortyGuard hackathon demo export)",
@@ -76,12 +75,26 @@ def _post_overpass(url, q):
 
 
 def fetch_osm_bbox(south, west, north, east):
+    TILE_CACHE.mkdir(parents=True, exist_ok=True)
+    cache_path = TILE_CACHE / f"{south:.3f}_{west:.3f}_{north:.3f}_{east:.3f}.json"
+    if cache_path.exists():
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        n = len(data.get("elements", []))
+        print(f"  cache hit {cache_path.name} ({n} elements)", flush=True)
+        if n > 0:
+            return data
     q = overpass_query(south, west, north, east)
     last_err = None
     for url in OVERPASS_URLS:
         print(f"  Overpass {url} ({south:.3f},{west:.3f},{north:.3f},{east:.3f})", flush=True)
         try:
-            return _post_overpass(url, q)
+            data = _post_overpass(url, q)
+            n = len(data.get("elements", []))
+            if n == 0:
+                print("    empty result, trying next mirror", flush=True)
+                continue
+            cache_path.write_text(json.dumps(data), encoding="utf-8")
+            return data
         except Exception as exc:
             last_err = f"{url}: {exc}"
             print("    failed:", last_err, flush=True)
@@ -166,6 +179,46 @@ def build_graph(osm):
         elen.append(round(length, 1))
 
     print(f"Graph: {len(nlon)} nodes, {len(eu)} directed edges", flush=True)
+    return keep_giant_component({"nlon": nlon, "nlat": nlat, "eu": eu, "ev": ev, "elen": elen})
+
+
+def keep_giant_component(graph):
+    from collections import deque
+
+    n = len(graph["nlon"])
+    adj = [[] for _ in range(n)]
+    for u, v in zip(graph["eu"], graph["ev"]):
+        adj[u].append(v)
+
+    seen = [False] * n
+    best = []
+    for i in range(n):
+        if seen[i]:
+            continue
+        q = deque([i])
+        seen[i] = True
+        comp = [i]
+        while q:
+            u = q.popleft()
+            for v in adj[u]:
+                if not seen[v]:
+                    seen[v] = True
+                    q.append(v)
+                    comp.append(v)
+        if len(comp) > len(best):
+            best = comp
+
+    keep = set(best)
+    remap = {old: new for new, old in enumerate(sorted(keep))}
+    nlon = [graph["nlon"][i] for i in sorted(keep)]
+    nlat = [graph["nlat"][i] for i in sorted(keep)]
+    eu, ev, elen = [], [], []
+    for u, v, length in zip(graph["eu"], graph["ev"], graph["elen"]):
+        if u in keep and v in keep:
+            eu.append(remap[u])
+            ev.append(remap[v])
+            elen.append(length)
+    print(f"Giant component: {len(nlon)} nodes, {len(eu)} edges (dropped {n - len(nlon)})", flush=True)
     return {"nlon": nlon, "nlat": nlat, "eu": eu, "ev": ev, "elen": elen}
 
 
