@@ -2,6 +2,10 @@
 
 Walk routing that prefers cooler streets over the shortest path.
 
+**Live demo:** [https://raw.githack.com/MudasserAfzal/CoolRoute/main/frontend/index.html](https://raw.githack.com/MudasserAfzal/CoolRoute/main/frontend/index.html)
+
+No login or install. Open it in a private/incognito window, then click **Demo route**.
+
 CoolRoute overlays FortyGuard heat tiles on an OpenStreetMap walk network for lower/mid Manhattan, then compares a **shortest** route with a **heat-averse** (“coolest”) route. The map is a small playground, not a city-wide trip planner.
 
 Heat tiles are ~100 m. Treat results as directional, not precise. Temperature field type (surface vs. air) is unverified.
